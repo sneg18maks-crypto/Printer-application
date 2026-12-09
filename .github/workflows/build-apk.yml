@@ -46,22 +46,11 @@ jobs:
             fi
           fi
 
-          # Принудительно ставим compileSdk = 36 для старых плагинов (фикс для file_picker)
-          cat << 'EOF' >> android/build.gradle.kts
-
-          subprojects {
-              afterEvaluate {
-                  if (extensions.findByName("android") != null) {
-                      extensions.configure<com.android.build.gradle.BaseExtension>("android") {
-                          compileSdkVersion(36)
-                      }
-                  }
-              }
-          }
-          EOF
-
           # Скачиваем зависимости
           flutter pub get
+
+          # Меняем compileSdk 34 на 36 напрямую в кэше старых плагинов (фикс для file_picker)
+          find "$PUB_CACHE" -name "build.gradle" -o -name "build.gradle.kts" | xargs -r sed -i 's/compileSdkVersion 34/compileSdkVersion 36/g; s/compileSdk = 34/compileSdk = 36/g; s/compileSdk 34/compileSdk 36/g'
 
           # Собираем релизный APK
           flutter build apk --release
