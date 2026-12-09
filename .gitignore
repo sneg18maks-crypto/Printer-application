@@ -1,0 +1,6 @@
+node_modules/
+app/android/
+app/build/
+app/.dart_tool/
+app/pubspec.lock
+firmware/esp32cam_bridge/config.h

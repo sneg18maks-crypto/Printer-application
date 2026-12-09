@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: printer-bridge
+    runtime: node
+    rootDir: server
+    buildCommand: npm install
+    startCommand: node index.js
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: API_TOKEN
+        generateValue: true
+      - key: DEVICE_TOKEN
+        generateValue: true
+      - key: PRINTER_SN
+        sync: false
+      - key: PRINTER_CHECK_CODE
+        sync: false
