@@ -1,4 +1,4 @@
-name: Build Printer Remote APK
+name: Build Printer Remote Windows EXE
 
 on:
   push:
@@ -7,17 +7,11 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
 
     steps:
       - name: Скачать код из репозитория
         uses: actions/checkout@v4
-
-      - name: Настройка Java 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '21'
 
       - name: Настройка Flutter
         uses: subosito/flutter-action@v2
@@ -25,41 +19,35 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Настроить Android и собрать APK
+      - name: Настроить Windows и собрать EXE
+        shell: pwsh
         run: |
           # Находим папку с pubspec.yaml (он лежит внутри app/)
-          PROJECT_DIR=$(dirname $(find . -name "pubspec.yaml" | head -n 1))
-          echo "Папка приложения: $PROJECT_DIR"
-          cd "$PROJECT_DIR"
+          $pubspec = Get-ChildItem -Recurse -Filter "pubspec.yaml" | Select-Object -First 1
+          $projectDir = $pubspec.DirectoryName
+          Write-Host "Папка приложения: $projectDir"
+          Set-Location $projectDir
 
-          # Создаем папку android
-          flutter create --platforms=android .
-
-          # Разрешаем интернет и локальный HTTP-трафик (для связи с ESP32 и сервером)
-          MANIFEST="android/app/src/main/AndroidManifest.xml"
-          if [ -f "$MANIFEST" ]; then
-            if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
-              sed -i 's/<application/<uses-permission android:name="android.permission.INTERNET"\/>\n    <application/' "$MANIFEST"
-            fi
-            if ! grep -q "usesCleartextTraffic" "$MANIFEST"; then
-              sed -i 's/<application/<application android:usesCleartextTraffic="true"/' "$MANIFEST"
-            fi
-          fi
+          # Генерируем поддержку Windows (папку windows/), так как её нет в архиве
+          flutter create --platforms=windows .
 
           # Скачиваем зависимости
           flutter pub get
 
-          # Меняем compileSdk 34 на 36 напрямую в кэше старых плагинов (фикс для file_picker)
-          find "$PUB_CACHE" -name "build.gradle" -o -name "build.gradle.kts" | xargs -r sed -i 's/compileSdkVersion 34/compileSdkVersion 36/g; s/compileSdk = 34/compileSdk = 36/g; s/compileSdk 34/compileSdk 36/g'
+          # Собираем релизную версию под Windows
+          flutter build windows --release
 
-          # Собираем релизный APK
-          flutter build apk --release
+          # Копируем всю папку Release (EXE + обязательные DLL и data) для упаковки
+          $releaseDir = Join-Path $projectDir "build\windows\x64\runner\Release"
+          if (-not (Test-Path $releaseDir)) {
+            $releaseDir = Join-Path $projectDir "build\windows\runner\Release"
+          }
+          
+          $outDir = Join-Path $env:GITHUB_WORKSPACE "printer-remote-windows"
+          Copy-Item -Path $releaseDir -Destination $outDir -Recurse
 
-          # Копируем готовый APK в корень для выгрузки
-          cp build/app/outputs/flutter-apk/app-release.apk $GITHUB_WORKSPACE/printer-remote-release.apk
-
-      - name: Сохранить готовый APK
+      - name: Сохранить готовый Windows EXE (архив с программой)
         uses: actions/upload-artifact@v4
         with:
-          name: printer-remote-apk
-          path: printer-remote-release.apk
+          name: printer-remote-windows-exe
+          path: printer-remote-windows/
