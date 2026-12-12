@@ -13,6 +13,10 @@ jobs:
       - name: Скачать код из репозитория
         uses: actions/checkout@v4
 
+      - name: Установить unzip для распаковки Flutter
+        shell: pwsh
+        run: choco install unzip -y
+
       - name: Настройка Flutter
         uses: subosito/flutter-action@v2
         with:
