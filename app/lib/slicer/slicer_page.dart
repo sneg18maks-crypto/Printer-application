@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -36,8 +37,13 @@ class _SlicerTabState extends State<SlicerTab> {
   String progressMsg = '';
   SliceResult? result;
   bool stale = false;
-  int viewMode = 0; // 0 — модель, 1 — слои
+
+  int viewMode = 0; // 0 — модель, 1 — слой (2D), 2 — нарезанная деталь (3D)
   double layer = 0;
+  bool onlyCurrent = false; // в 3D показывать только текущий слой
+  List<int> legendTypes = const []; // какие типы линий реально есть в нарезке
+  Timer? _playTimer;
+  bool get playing => _playTimer != null;
 
   bool printAfter = false;
   bool sendingToPrinter = false;
@@ -51,6 +57,7 @@ class _SlicerTabState extends State<SlicerTab> {
 
   @override
   void dispose() {
+    _playTimer?.cancel();
     scaleCtl.dispose();
     super.dispose();
   }
@@ -108,11 +115,13 @@ class _SlicerTabState extends State<SlicerTab> {
       final raw = await compute(parseStlBytes, bytes);
       if (raw.isEmpty) throw Exception('В файле нет треугольников');
       final t = placeOnBed(raw, s.bedX, s.bedY);
+      _stopPlay();
       tris = t;
       fileName = f.name;
       result = null;
       stale = false;
       viewMode = 0;
+      legendTypes = const [];
       scaleCtl.text = '100';
       await _refreshView();
     } catch (e) {
@@ -129,10 +138,12 @@ class _SlicerTabState extends State<SlicerTab> {
   }
 
   Future<void> _apply(Float32List t) async {
+    _stopPlay();
     tris = placeOnBed(t, s.bedX, s.bedY);
     result = null;
     stale = false;
     viewMode = 0;
+    legendTypes = const [];
     await _refreshView();
   }
 
@@ -175,6 +186,7 @@ class _SlicerTabState extends State<SlicerTab> {
       return;
     }
     _save();
+    _stopPlay();
     setState(() {
       slicing = true;
       progress = 0;
@@ -191,11 +203,15 @@ class _SlicerTabState extends State<SlicerTab> {
         }
       });
       if (!mounted) return;
+      final present = <int>{};
+      for (final ty in r.types) present.add(ty);
       setState(() {
         result = r;
         stale = false;
-        viewMode = 1;
+        viewMode = 2; // сразу открываем 3D-предпросмотр нарезанной детали
+        onlyCurrent = false;
         layer = (r.layers - 1).toDouble();
+        legendTypes = present.toList()..sort();
       });
     } catch (e) {
       _snack('Ошибка нарезки: ${e.toString().replaceFirst('Exception: ', '')}');
@@ -244,6 +260,57 @@ class _SlicerTabState extends State<SlicerTab> {
     });
   }
 
+  // ───────────── проигрывание слоёв ─────────────
+
+  void _stopPlay() {
+    _playTimer?.cancel();
+    _playTimer = null;
+  }
+
+  /// Проигрывание печати по слоям (~8 секунд на всю деталь).
+  void _togglePlay() {
+    final r = result;
+    if (r == null) return;
+    if (_playTimer != null) {
+      setState(_stopPlay);
+      return;
+    }
+    final step = math.max(1, (r.layers / 150).round());
+    if (layer.round() >= r.layers - 1) layer = 0;
+    _playTimer = Timer.periodic(const Duration(milliseconds: 50), (_) {
+      if (!mounted) {
+        _stopPlay();
+        return;
+      }
+      setState(() {
+        final next = layer.round() + step;
+        if (next >= r.layers - 1) {
+          layer = (r.layers - 1).toDouble();
+          _stopPlay();
+        } else {
+          layer = next.toDouble();
+        }
+      });
+    });
+    setState(() {});
+  }
+
+  void _stepLayer(int d) {
+    final r = result;
+    if (r == null) return;
+    _stopPlay();
+    setState(() => layer = (layer.round() + d).clamp(0, r.layers - 1).toDouble());
+  }
+
+  Widget _navBtn(IconData icon, VoidCallback? onTap) => IconButton(
+        onPressed: onTap,
+        icon: Icon(icon, size: 20),
+        padding: EdgeInsets.zero,
+        visualDensity: VisualDensity.compact,
+        constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+        color: Pal.of(context).text,
+      );
+
   // ───────────── интерфейс ─────────────
 
   Widget _row(String title, Widget child) => Padding(
@@ -256,40 +323,93 @@ class _SlicerTabState extends State<SlicerTab> {
       );
 
   Widget _preview() {
-    final t = tris!;
-    final m = meshInfo(t);
+    final p = Pal.of(context);
+    final m = meshInfo(tris!);
     final r = result;
-    final lr = (r != null && viewMode == 1) ? r : null; // результат, если открыт режим «Слои»
-    return Column(children: [
+    final maxL = r == null ? 1 : math.max(1, r.layers - 1);
+    final cur = r == null ? 0 : layer.round().clamp(0, r.layers - 1).toInt();
+
+    Widget view;
+    if (r != null && viewMode == 2) {
+      view = ToolpathView(
+        result: r,
+        layer: cur,
+        bedX: s.bedX,
+        bedY: s.bedY,
+        lineWidth: s.lineWidth,
+        onlyCurrent: onlyCurrent,
+      );
+    } else if (r != null && viewMode == 1) {
+      view = LayerView(result: r, layer: cur, bedX: s.bedX, bedY: s.bedY);
+    } else {
+      view = ModelView(tris: viewTris, bedX: s.bedX, bedY: s.bedY, height: m.sz);
+    }
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       SizedBox(
-        height: 320,
+        height: 340,
         child: Stack(children: [
-          Positioned.fill(
-            child: lr != null
-                ? LayerView(result: lr, layer: layer.round(), bedX: s.bedX, bedY: s.bedY)
-                : ModelView(tris: viewTris, bedX: s.bedX, bedY: s.bedY, height: m.sz),
-          ),
+          Positioned.fill(child: view),
           if (r != null)
             Positioned(
               right: 10,
               top: 10,
-              child: Pills<int>(items: const [(0, 'Модель'), (1, 'Слои')], value: viewMode, onChanged: (v) => setState(() => viewMode = v)),
+              child: Pills<int>(
+                items: const [(0, 'Модель'), (1, 'Слой'), (2, '3D')],
+                value: viewMode,
+                onChanged: (v) {
+                  _stopPlay();
+                  setState(() => viewMode = v);
+                },
+              ),
+            ),
+          if (r != null && viewMode != 0 && stale)
+            Positioned(
+              left: 10,
+              top: 10,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(color: p.panel, borderRadius: BorderRadius.circular(8), border: Border.all(color: p.line)),
+                child: Text('старая нарезка', style: TextStyle(fontSize: 11, color: p.dim)),
+              ),
             ),
         ]),
       ),
-      if (lr != null)
+      if (r != null && viewMode != 0) ...[
         Row(children: [
+          _navBtn(playing ? Icons.pause : Icons.play_arrow, _togglePlay),
           Expanded(
             child: Slider(
-              value: layer.clamp(0, math.max(1, lr.layers - 1)).toDouble(),
+              value: math.min(cur, maxL).toDouble(),
               min: 0,
-              max: math.max(1, lr.layers - 1).toDouble(),
-              divisions: lr.layers > 2 ? lr.layers - 1 : null,
-              onChanged: (v) => setState(() => layer = v),
+              max: maxL.toDouble(),
+              divisions: r.layers > 1 ? r.layers - 1 : null,
+              onChanged: (v) {
+                _stopPlay();
+                setState(() => layer = v);
+              },
             ),
           ),
-          Text('${layer.round() + 1}/${lr.layers}', style: TextStyle(color: Pal.of(context).dim, fontSize: 12)),
+          _navBtn(Icons.chevron_left, () => _stepLayer(-1)),
+          _navBtn(Icons.chevron_right, () => _stepLayer(1)),
+          SizedBox(
+            width: 56,
+            child: Text('${cur + 1}/${r.layers}', textAlign: TextAlign.right, style: TextStyle(color: p.dim, fontSize: 12)),
+          ),
         ]),
+        Row(children: [
+          Text('Z ${r.layerZ[cur].toStringAsFixed(2)} мм', style: TextStyle(color: p.dim, fontSize: 12)),
+          const Spacer(),
+          if (viewMode == 2)
+            TextButton.icon(
+              onPressed: () => setState(() => onlyCurrent = !onlyCurrent),
+              icon: Icon(onlyCurrent ? Icons.layers_clear : Icons.layers, size: 16),
+              label: Text(onlyCurrent ? 'Только слой' : 'Вся деталь', style: const TextStyle(fontSize: 12)),
+            ),
+        ]),
+        const SizedBox(height: 4),
+        ToolpathLegend(types: legendTypes),
+      ],
     ]);
   }
 
@@ -435,27 +555,27 @@ class _SlicerTabState extends State<SlicerTab> {
       Panel(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
         child: ExpansionTile(
-            tilePadding: EdgeInsets.zero,
-            childrenPadding: const EdgeInsets.only(bottom: 12),
-            shape: const Border(),
-            collapsedShape: const Border(),
-            title: const Text('Ретракт, вентилятор, координаты'),
-            children: [
-              Row(children: [
-                Expanded(child: NumField(label: 'Ретракт', suffix: 'мм', value: s.retract, onChanged: (v) => _set(() => s.retract = v))),
-                const SizedBox(width: 10),
-                Expanded(child: NumField(label: 'Вентилятор', suffix: '%', value: s.fan, onChanged: (v) => _set(() => s.fan = v))),
-                const SizedBox(width: 10),
-                Expanded(child: NumField(label: 'Поток', suffix: '%', value: s.flow * 100, onChanged: (v) => _set(() => s.flow = v / 100))),
-              ]),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                value: s.originCenter,
-                onChanged: (v) => _set(() => s.originCenter = v),
-                title: const Text('(0,0) в центре стола'),
-                subtitle: const Text('Так у штатной прошивки 5M. Меняй, только если печать смещена.'),
-              ),
-            ],
+          tilePadding: EdgeInsets.zero,
+          childrenPadding: const EdgeInsets.only(bottom: 12),
+          shape: const Border(),
+          collapsedShape: const Border(),
+          title: const Text('Ретракт, вентилятор, координаты'),
+          children: [
+            Row(children: [
+              Expanded(child: NumField(label: 'Ретракт', suffix: 'мм', value: s.retract, onChanged: (v) => _set(() => s.retract = v))),
+              const SizedBox(width: 10),
+              Expanded(child: NumField(label: 'Вентилятор', suffix: '%', value: s.fan, onChanged: (v) => _set(() => s.fan = v))),
+              const SizedBox(width: 10),
+              Expanded(child: NumField(label: 'Поток', suffix: '%', value: s.flow * 100, onChanged: (v) => _set(() => s.flow = v / 100))),
+            ]),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              value: s.originCenter,
+              onChanged: (v) => _set(() => s.originCenter = v),
+              title: const Text('(0,0) в центре стола'),
+              subtitle: const Text('Так у штатной прошивки 5M. Меняй, только если печать смещена.'),
+            ),
+          ],
         ),
       ),
     ]);
